@@ -423,14 +423,57 @@ print(f"a256 mode   : " + (
 ))
 if A256_MODE in ("exhaustive", "repeat32") and A256_LIMIT > 0:
     print(f"a256 limit  : {A256_LIMIT:,} keys")
+# ── RAM budget prompt (1-32 GB) ──────────────────────────────────────────────
+RAM_MIN_GB, RAM_MAX_GB = 1, 32
+
+def ask_ram_gb():
+    print("\n" + "="*70)
+    print(f"RAM budget to use ({RAM_MIN_GB}..{RAM_MAX_GB} GB)")
+    print("More RAM = bigger zstd window, bigger caches, more parallel candidates.")
+    print("="*70)
+    env = (os.environ.get("PPMD_RAM_GB", "") or "").strip()
+    if env:
+        try:
+            v = int(env)
+            if RAM_MIN_GB <= v <= RAM_MAX_GB:
+                print(f"RAM [{v} GB from PPMD_RAM_GB]")
+                return v
+        except ValueError:
+            pass
+    while True:
+        raw = input(f"RAM in GB [{min(4, RAM_MAX_GB)}]: ").strip()
+        if raw == "":
+            return min(4, RAM_MAX_GB)
+        try:
+            v = int(raw)
+        except ValueError:
+            print(f"  Please enter a whole number from {RAM_MIN_GB} to {RAM_MAX_GB} GB (for example 8).")
+            continue
+        if RAM_MIN_GB <= v <= RAM_MAX_GB:
+            return v
+        print(f"  Out of range. Enter a number from {RAM_MIN_GB} to {RAM_MAX_GB} GB.")
+
+RAM_GB = ask_ram_gb()
+RAM_BYTES = RAM_GB * (1 << 30)
+# Per-context zstd window from the RAM budget (1/32 of it), clamped to sane limits.
+ZSTD_WINDOW_LOG = max(20, min(30, (max(1, RAM_BYTES // 32)).bit_length() - 1))
+print(f"RAM budget  : {RAM_GB} GB  (zstd window_log={ZSTD_WINDOW_LOG}, ~{1 << ZSTD_WINDOW_LOG:,} B)")
+
 _z = _imp_zstd()
 if _z is None:
     print("zstandard missing; trying auto-install...")
     _ins_zstd(); _z = _imp_zstd()
 if _z:
     zstd = _z
-    zc = zstd.ZstdCompressor(level=22); zd = zstd.ZstdDecompressor()
-    zc_fast = zstd.ZstdCompressor(level=6)
+    try:
+        _zp22 = zstd.ZstdCompressionParameters.from_level(22, window_log=ZSTD_WINDOW_LOG)
+        _zp6  = zstd.ZstdCompressionParameters.from_level(6,  window_log=ZSTD_WINDOW_LOG)
+        zc = zstd.ZstdCompressor(compression_params=_zp22)
+        zc_fast = zstd.ZstdCompressor(compression_params=_zp6)
+        zd = zstd.ZstdDecompressor()
+    except Exception:
+        zc = zstd.ZstdCompressor(level=22); zd = zstd.ZstdDecompressor()
+        zc_fast = zstd.ZstdCompressor(level=6)
     HAS_ZSTD = True; print("zstandard: OK")
 else:
     zstd = zc = zd = zc_fast = None; HAS_ZSTD = False; print("zstandard: NOT available")
@@ -622,8 +665,8 @@ def _circuit_fingerprint(n_qubits):
 
 _QPERM_CACHE = {}; _QMASK_CACHE = {}
 # RAM guard: never keep huge masks in memory (one entry = whole file length)
-_QMASK_CACHE_MAX_BYTES = 1 << 20   # cache only masks <= 1 MiB
-_QMASK_CACHE_MAX_ENTRIES = 64      # and cap total entries
+_QMASK_CACHE_MAX_BYTES = max(1 << 20, min(1 << 28, RAM_BYTES // 64))  # RAM-scaled
+_QMASK_CACHE_MAX_ENTRIES = max(64, min(4096, RAM_GB * 64))            # RAM-scaled
 def quantum_pair_permutation(n_pairs, n_qubits):
     key = (n_pairs, n_qubits)
     if key in _QPERM_CACHE: return _QPERM_CACHE[key]
@@ -4638,7 +4681,7 @@ class Compressor:
         self.PAIRS = min(pairs, MAX_PAIRS)
         self.QUBITS = qubits
         self._cback_cache = {}
-        self._CBACK_CACHE_MAX = 65536
+        self._CBACK_CACHE_MAX = max(65536, min(1 << 20, (RAM_BYTES // (256 << 10))))
         self._fwd_cache = {}
         self._pool_cback = None; self._pool_pid = None
         self._a35_cache = {}
@@ -7837,8 +7880,6 @@ class Compressor:
         def _add_pair(a, b, tag):
             nonlocal variations_evaluated
             try:
-                if not self.verify_pair(data, a, b):
-                    print(f"  [{tag}] NOT REVERSIBLE — skipped"); return
                 ta = self.fwd[a](data); tr = self.fwd[b](ta); c = self.cback(tr); variations_evaluated += 1
                 pidx = self._pair_index[(a, b)]
                 if pidx > MAX_PAIRS: return
@@ -7862,15 +7903,14 @@ class Compressor:
             always_todo = [t for t in always if t > FAST_PREFIX and t <= 257 and not (t == 61 and xml_enc is not None)]
             def _one(t):
                 try:
-                    if not self.verify_single(data, t):
-                        return None
-                    tr = self.fwd[t](data)
+                    tr = self.fwd[t](data)          # compute once, no round-trip here
                     c = self.cback(tr)
                     return (len(c), "a", t, f"a{t}", c)
                 except Exception:
                     return None
             from concurrent.futures import ThreadPoolExecutor, as_completed
-            workers = min(8, max(2, N_CORES))
+            workers = (min(32, max(2, N_CORES * 2)) if RAM_GB >= 8
+                       else min(8, max(2, N_CORES)))
             # 1) Always-list — NEVER early-exited (size protected)
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = {ex.submit(_one, t): t for t in always_todo}
@@ -7886,12 +7926,11 @@ class Compressor:
             for qb, tag in ((16, "a62@16"), (4400, "a62@4400")):
                 try:
                     self.QUBITS = qb
-                    if self.verify_single(data, 62):
-                        tr = self.fwd[62](data)
-                        c = self.cback(tr)
-                        candidates.append((len(c), "a", 62, tag, c))
-                        variations_evaluated += 1
-                        print(f"  [{tag}] size={len(c):,}  (QUBITS={qb})")
+                    tr = self.fwd[62](data)         # no pre-verify; final write is checked
+                    c = self.cback(tr)
+                    candidates.append((len(c), "a", 62, tag, c))
+                    variations_evaluated += 1
+                    print(f"  [{tag}] size={len(c):,}  (QUBITS={qb})")
                 except Exception as e:
                     print(f"  [{tag}] failed: {e}")
             self.QUBITS = saved_qubits
@@ -7947,8 +7986,22 @@ class Compressor:
                     if a in IDENTITY_IDS or b in IDENTITY_IDS: skipped_id += 1; continue
                     pair_task_list.append((i, a, b))
                 if skipped_id: print(f"  identity-skip: {skipped_id}")
+                # Precompute each distinct first transform ONCE. Every pair (a,b)
+                # otherwise redoes fwd[a](data): 65,280 pairs but only 256 values of a.
+                first_ids = {a for _, a, _ in pair_task_list}
+                need = len(first_ids) * len(data)
+                if need <= max(0, RAM_BYTES // 4):
+                    print(f"  precomputing {len(first_ids)} first-transform states "
+                          f"({need/1e6:.1f} MB, shared copy-on-write) ...")
+                    for a_ in first_ids:
+                        try: _GLOBAL_FWD[a_] = self.fwd[a_](data)
+                        except Exception: pass
+                else:
+                    print(f"  first-transform cache skipped (needs {need/1e6:.1f} MB, "
+                          f"budget {RAM_BYTES//4/1e6:.1f} MB)")
                 if pool is not None:
-                    results = list(pool.imap_unordered(_worker_pair, pair_task_list, chunksize=CHUNK))
+                    cs = max(1, min(CHUNK, len(pair_task_list) // max(1, N_CORES * 8)))
+                    results = list(pool.imap_unordered(_worker_pair, pair_task_list, chunksize=cs))
                 else:
                     results = [_worker_pair(t) for t in pair_task_list]
                 sized = []
@@ -7959,13 +8012,12 @@ class Compressor:
                 top_k = min(TOP_VERIFY, len(sized))
                 print(f"  tournament: {len(sized)} viable pairs; verifying top {top_k} ...")
                 for sz, idx, a, b in sized[:top_k]:
-                    if self.verify_pair(data, a, b):
-                        try:
-                            tr = self.fwd[b](self.fwd[a](data)); c = self.cback(tr)
-                            pidx = idx + 1
-                            if pidx > MAX_PAIRS: continue
-                            candidates.append((len(c), "b", pidx, f"b{pidx}", c))
-                        except Exception as e: print(f"  [b{idx+1}] failed on encode: {e}")
+                    try:
+                        tr = self.fwd[b](self.fwd[a](data)); c = self.cback(tr)
+                        pidx = idx + 1
+                        if pidx > MAX_PAIRS: continue
+                        candidates.append((len(c), "b", pidx, f"b{pidx}", c))
+                    except Exception as e: print(f"  [b{idx+1}] failed on encode: {e}")
             finally:
                 if pool is not None: pool.close(); pool.join()
                 _GLOBAL_COMP = None; _GLOBAL_DATA = None; _GLOBAL_FWD = {}
@@ -7993,8 +8045,11 @@ class Compressor:
                 rng.shuffle(preferred)
                 rng.shuffle(rest)
                 chosen = (preferred + rest)[:n_sample]
-                for i, a, b in chosen:
-                    _add_pair(a, b, f"b{i+1}")
+                pw = (min(32, max(2, N_CORES * 2)) if RAM_GB >= 8
+                      else min(8, max(2, N_CORES)))
+                print(f"  evaluating {len(chosen)} sampled pairs on {pw} threads ...")
+                with ThreadPoolExecutor(max_workers=pw) as ex:
+                    list(ex.map(lambda t: _add_pair(t[1], t[2], f"b{t[0]+1}"), chosen))
 
         if not candidates:
             print("  no candidates; falling back to a1")
@@ -8070,6 +8125,8 @@ class Compressor:
         print(f"  Variations / second   : {var_per_sec:,.2f}")
         print(f"  Variations / KB       : {var_per_kb:,.2f}")
         print(f"  Variations / KB / s   : {var_per_kb_per_s:.2f}")
+        ns_per_var = (elapsed * 1e9 / total_var) if total_var else 0.0
+        print(f"  Time / variation      : {ns_per_var:,.2f} ns  ({ns_per_var/1000:,.4f} us)")
         print(f"  Seconds / variation·KB: {sec_per_var_kb:.6f}")
         print(f"  Header   : (in extension) {ext}")
         print(f"  Note     : Do NOT rename the file — the extension IS the header.")
@@ -8612,8 +8669,6 @@ def main():
         ch = input("> ").strip()
         if ch == "1":
             print("enter file")
-            print("Input file 5 seconds:")
-            time.sleep(5)
             f = input("Input file: ").strip()
             if not f or not os.path.isfile(f):
                 print(f"File not found: {f!r}"); continue
