@@ -426,6 +426,28 @@ if A256_MODE in ("exhaustive", "repeat32") and A256_LIMIT > 0:
 # ── RAM budget prompt (1-32 GB) ──────────────────────────────────────────────
 RAM_MIN_GB, RAM_MAX_GB = 1, 32
 
+def safe_input(prompt, default=""):
+    """input() that never dies on EOF / Ctrl-C — returns the default instead."""
+    try:
+        return input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return default
+
+def parse_gb(raw):
+    """Accept 8, '8', '8GB', '8 gb', '8GiB'. Reject words like 'babah'."""
+    t = (raw or "").strip().lower().replace(" ", "")
+    for suffix in ("gib", "gb", "g"):
+        if t.endswith(suffix):
+            t = t[:-len(suffix)]
+            break
+    if t == "":
+        return None
+    try:
+        return int(t)
+    except ValueError:
+        return None
+
 def ask_ram_gb():
     print("\n" + "="*70)
     print(f"RAM budget to use ({RAM_MIN_GB}..{RAM_MAX_GB} GB)")
@@ -433,31 +455,31 @@ def ask_ram_gb():
     print("="*70)
     env = (os.environ.get("PPMD_RAM_GB", "") or "").strip()
     if env:
-        try:
-            v = int(env)
-            if RAM_MIN_GB <= v <= RAM_MAX_GB:
-                print(f"RAM [{v} GB from PPMD_RAM_GB]")
-                return v
-        except ValueError:
-            pass
+        v = parse_gb(env)
+        if v is not None and RAM_MIN_GB <= v <= RAM_MAX_GB:
+            print(f"RAM [{v} GB from PPMD_RAM_GB]")
+            return v
+    default = min(4, RAM_MAX_GB)
     while True:
-        raw = input(f"RAM in GB [{min(4, RAM_MAX_GB)}]: ").strip()
-        if raw == "":
-            return min(4, RAM_MAX_GB)
-        try:
-            v = int(raw)
-        except ValueError:
-            print(f"  Please enter a whole number from {RAM_MIN_GB} to {RAM_MAX_GB} GB (for example 8).")
+        raw = safe_input(f"RAM in GB [{default}]: ", "")
+        if raw.strip() == "":
+            return default
+        v = parse_gb(raw)
+        if v is None:
+            print(f"  '{raw.strip()}' is not a number. Enter a whole number "
+                  f"from {RAM_MIN_GB} to {RAM_MAX_GB} GB, for example 8.")
             continue
         if RAM_MIN_GB <= v <= RAM_MAX_GB:
             return v
-        print(f"  Out of range. Enter a number from {RAM_MIN_GB} to {RAM_MAX_GB} GB.")
+        print(f"  {v} GB is out of range. Enter a number from "
+              f"{RAM_MIN_GB} to {RAM_MAX_GB} GB.")
 
-RAM_GB = ask_ram_gb()
+# Automatic budget: always 16 GB, never more, no prompt.
+RAM_GB = 16
 RAM_BYTES = RAM_GB * (1 << 30)
 # Per-context zstd window from the RAM budget (1/32 of it), clamped to sane limits.
 ZSTD_WINDOW_LOG = max(20, min(30, (max(1, RAM_BYTES // 32)).bit_length() - 1))
-print(f"RAM budget  : {RAM_GB} GB  (zstd window_log={ZSTD_WINDOW_LOG}, ~{1 << ZSTD_WINDOW_LOG:,} B)")
+print(f"RAM budget  : {RAM_GB} GB automatic (never more; zstd window_log={ZSTD_WINDOW_LOG}, ~{1 << ZSTD_WINDOW_LOG:,} B)")
 
 _z = _imp_zstd()
 if _z is None:
@@ -477,6 +499,27 @@ if _z:
     HAS_ZSTD = True; print("zstandard: OK")
 else:
     zstd = zc = zd = zc_fast = None; HAS_ZSTD = False; print("zstandard: NOT available")
+
+def set_ram_budget(gb):
+    """Re-pick the RAM budget (1..32 GB) and rebuild the zstd contexts."""
+    global RAM_GB, RAM_BYTES, ZSTD_WINDOW_LOG, zc, zc_fast
+    gb = max(1, min(32, int(gb)))
+    if gb == RAM_GB and zc is not None:
+        return RAM_GB
+    RAM_GB = gb
+    RAM_BYTES = gb * (1 << 30)
+    ZSTD_WINDOW_LOG = max(20, min(30, (max(1, RAM_BYTES // 32)).bit_length() - 1))
+    if HAS_ZSTD and zstd is not None:
+        try:
+            zc = zstd.ZstdCompressor(compression_params=zstd.ZstdCompressionParameters.from_level(
+                22, window_log=ZSTD_WINDOW_LOG))
+            zc_fast = zstd.ZstdCompressor(compression_params=zstd.ZstdCompressionParameters.from_level(
+                6, window_log=ZSTD_WINDOW_LOG))
+        except Exception:
+            zc = zstd.ZstdCompressor(level=22)
+            zc_fast = zstd.ZstdCompressor(level=6)
+    print(f"  RAM budget set: {gb} GB (zstd window_log={ZSTD_WINDOW_LOG}, ~{1 << ZSTD_WINDOW_LOG:,} B)")
+    return gb
 
 def inst(pkg):
     print(f"Installing {pkg}...")
@@ -699,7 +742,7 @@ QUBIT_LIMIT = 4400
 def ask_qubits():
     print("\n" + "="*70); print(f"Qiskit qubit count (1..{QUBIT_LIMIT})"); print("="*70)
     while True:
-        raw = input(f"Qubits [{QUBIT_LIMIT}]: ").strip()
+        raw = safe_input(f"Qubits [{QUBIT_LIMIT}]: ", "").strip()
         if raw == "": return QUBIT_LIMIT
         try:
             v = int(raw)
@@ -714,7 +757,7 @@ def ask_pairs(n_qubits=16):
     print(f"Pair count (1..{cap})  [qubits={n_qubits}, hard cap {MAX_PAIRS}]")
     print("="*70)
     while True:
-        raw = input(f"Pairs [{cap}]: ").strip()
+        raw = safe_input(f"Pairs [{cap}]: ", "").strip()
         if raw == "": return cap
         try:
             v = int(raw)
@@ -7852,6 +7895,15 @@ class Compressor:
         if len(data) == 0:
             print(f"Error: {infile!r} is empty."); return
         print(f"\nInput: {len(data):,} bytes"); print("="*64)
+        # Automatic size check + automatic RAM (1..32 GB, scales with file size)
+        _mb = len(data) / (1024.0 * 1024.0)
+        if len(data) < 2 * 1024 * 1024:
+            _gb = max(1, min(2, int(math.ceil(_mb)) or 1))
+            print(f"  Size check: {_mb:.2f} MB < 2 MB -> JPQ6 mode, RAM {_gb} GB")
+        else:
+            _gb = max(2, min(32, int(math.ceil(_mb / 16.0))))
+            print(f"  Size check: {_mb:.2f} MB >= 2 MB -> JPQ6_f mode, RAM {_gb} GB")
+        set_ram_budget(_gb)
         print(f"Mode: FAST ({'ON' if FAST_MODE else 'OFF'}) full-singles={'ON' if FULL_SINGLES else 'OFF'} "
               f"full-pairs={'ON' if FULL_PAIRS else 'OFF'} skip-slow={'ON' if SKIP_SLOW else 'OFF'} a256={A256_MODE}")
         print(f"Header: extension only  <orig>.aXXXX  (XXXX = 4 hex digits)")
@@ -7909,8 +7961,10 @@ class Compressor:
                 except Exception:
                     return None
             from concurrent.futures import ThreadPoolExecutor, as_completed
-            workers = (min(32, max(2, N_CORES * 2)) if RAM_GB >= 8
-                       else min(8, max(2, N_CORES)))
+            _win_bytes = 1 << ZSTD_WINDOW_LOG
+            _cap = max(2, int(RAM_BYTES // max(1, _win_bytes * 4)))
+            workers = min(32, max(2, N_CORES * 2), _cap) if RAM_GB >= 8 \
+                      else min(8, max(2, N_CORES), _cap)
             # 1) Always-list — NEVER early-exited (size protected)
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = {ex.submit(_one, t): t for t in always_todo}
@@ -8024,6 +8078,10 @@ class Compressor:
         elif not selftest:
             # JPQ7-SPEED path: sample FAST_PAIR_SAMPLE pairs instead of full 65k
             n_sample = min(FAST_PAIR_SAMPLE, len(self.pairs), self.PAIRS)
+            if len(data) < 2 * 1024 * 1024:
+                # JPQ6 small-file path (<2 MB): keep the pair sample tiny
+                n_sample = min(8, n_sample)
+                print(f"\n  small file (<2 MB): JPQ6 mode")
             print(f"\n  Phase 2 (fast): sampling {n_sample} pairs (of {len(self.pairs):,}) ...")
             # Always try a few known-good pairs first
             for (a, b) in [(61, 1), (61, 62), (62, 1), (63, 1), (66, 1), (70, 1), (75, 1),
