@@ -1,4 +1,6 @@
-# JPQ6_zstd22.py  -- every zstd context at level 22 (proxy pass included), 64 GB budget
+# Uniform small-input search: every size 1..550 bytes sweeps block lengths 1..550
+# with the same 550 candidates per length, using the 4400-qubit seed.
+# JPQ6_uniform550_z22.py  -- uniform 1..550 sweep, every zstd context at level 22
 # More RAM raises the zstd window ceiling and candidate buffers; it does NOT
 # multiply CPU speed. Transforms stay one-per-core.
 #!/usr/bin/env python3
@@ -7594,8 +7596,8 @@ class Compressor:
             return self._t256_sampled(d)
         if L < 4:
             return b'\x00' + d
-        maxB = min(A256_BLOCK_MAX, L, SMALL_FILE_LIMIT)
-        nC = A256_BLOCK_CANDIDATES
+        maxB = A256_BLOCK_MAX
+        nC = A256_BLOCK_MAX
         if A256_VERIFY_FAST:
             maxB = min(maxB, 24); nC = min(nC, 8)
         raw_score = len(zlib.compress(d, 1)) + 1
