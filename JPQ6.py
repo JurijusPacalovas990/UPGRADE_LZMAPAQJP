@@ -25,7 +25,7 @@
 #   + FIX a252–a255 (_F_delta_reverse small-input identity: f = reverse)
 
 import math, random, decimal, hashlib, base64, heapq, struct, os
-import json, threading
+import json, threading, tempfile, shutil, time
 import tempfile, re, sys, subprocess, importlib, time, site, shutil
 import urllib.request
 import multiprocessing as mp
@@ -148,13 +148,36 @@ FAST_PAIR_SAMPLE   = max(0, min(65280, int(os.environ.get("PPMD_FAST_PAIR_SAMPLE
 
 
 
-# ---- b1..b16 per-id slots, then best-of with external lpaq/paq/zpaq ----
-SLOT_IDS     = tuple(range(1, 17))
-PICKS        = os.environ.get("PPMD_PICKS", "1") != "0"
-PICK_DIR     = os.environ.get("PPMD_PICK_DIR", "")
-EXTERNAL     = os.environ.get("PPMD_EXTERNAL", "1") != "0"
-EXT_TIMEOUT  = int(os.environ.get("PPMD_EXT_TIMEOUT", "120") or "120")
-CHOICE_LOG   = os.environ.get("PPMD_CHOICE_LOG", "")
+# ---- never abort: retry every failure, adding 1s of delay each round ----
+SLOT_IDS    = tuple(range(1, 17)) + (256, 257)
+PICKS       = os.environ.get("PPMD_PICKS", "1") != "0"
+PICK_DIR    = os.environ.get("PPMD_PICK_DIR", "")
+EXTERNAL    = os.environ.get("PPMD_EXTERNAL", "1") != "0"
+EXT_TIMEOUT = int(os.environ.get("PPMD_EXT_TIMEOUT", "180") or "180")
+RETRIES     = int(os.environ.get("PPMD_RETRIES", "4") or "4")
+BACKOFF     = float(os.environ.get("PPMD_BACKOFF", "1.0") or "1.0")
+CHOICE_LOG  = os.environ.get("PPMD_CHOICE_LOG", "")
+
+def _retry(fn, label, tries=None):
+    """Run fn; on any failure sleep 1s, then 2s, then 3s... and try again."""
+    tries = RETRIES if tries is None else tries
+    last = None
+    for i in range(max(1, tries)):
+        try:
+            r = fn()
+            if r is not None:
+                if i:
+                    print(f"    {label}: ok on retry {i}")
+                return r
+            last = "empty"
+        except Exception as e:
+            last = e
+        if i + 1 < max(1, tries):
+            wait = BACKOFF * (i + 1)
+            print(f"    {label}: retry {i + 1}/{tries} in {wait:.1f}s ({last})")
+            time.sleep(wait)
+    print(f"    {label}: gave up after {tries} tries ({last})")
+    return None
 
 def _slot_dir(infile):
     base = PICK_DIR or os.path.dirname(os.path.abspath(infile)) or "."
@@ -164,74 +187,129 @@ def _slot_dir(infile):
         pass
     return base
 
+def _stem(infile):
+    return os.path.basename(os.path.abspath(infile))
+
 def _save_slots(comp, data, infile):
-    """b1..b16: the best blob for each transform id 1..16."""
     base = _slot_dir(infile)
     out = {}
     for t_id in SLOT_IDS:
-        try:
+        def attempt(t_id=t_id):
             blob = comp.cback(comp.fwd[t_id](data))
             if comp._decode_blob(blob, "a", t_id) != data:
-                continue
-        except Exception:
-            continue
-        name = f"b{t_id}"
-        try:
-            with open(os.path.join(base, name), "wb") as fh:
+                return None
+            name = f"{_stem(infile)}.x.b{t_id}" if t_id <= 16 else f"{_stem(infile)}.x.a{t_id}"
+            path = os.path.join(base, name)
+            with open(path, "wb") as fh:
                 fh.write(bytes([t_id & 0xFF]) + blob)
-        except Exception:
-            continue
-        out[name] = len(blob)
-    if out:
-        print(f"  slots saved: {', '.join(f'{k}={v}B' for k, v in out.items())}")
+            return (name, path)
+        r = _retry(attempt, f"slot {t_id}", tries=3)
+        if r:
+            out[r[0]] = (r[1], t_id)
     return out
 
-def _try_external(data, infile):
-    """Compress a temp copy with zpaq / lpaq / paq if present."""
-    import tempfile, subprocess, shutil as _sh
-    res = {}
-    tools = [("zpaq", ["zpaq", "a", "{out}", "{inp}", "-m1"]),
-             ("lpaq", ["lpaq1", "{inp}", "{out}"]),
-             ("paq",  ["paq8px", "-1", "{inp}"])]
-    tmpd = tempfile.mkdtemp(prefix="jp_ext_")
-    try:
-        src = os.path.join(tmpd, "in.bin")
+def _run_tool(name, args, data, tmpd):
+    import subprocess, shutil as _sh
+    exe = _sh.which(name)
+    if not exe:
+        return None
+    src = os.path.join(tmpd, "in.bin")
+    if not os.path.isfile(src):
         with open(src, "wb") as fh:
             fh.write(data)
-        for name, cmd in tools:
-            exe = _sh.which(cmd[0])
-            if not exe:
+    outp = os.path.join(tmpd, f"{name}.out")
+    argv = [exe] + [a.replace("{inp}", src).replace("{out}", outp) for a in args]
+    subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=EXT_TIMEOUT, check=False)
+    cand = outp if os.path.isfile(outp) else src + ".zpaq"
+    for c in (cand, outp + ".zpaq", src + ".zpaq", src + ".lpaq", src + ".paq8px", src + ".jpx"):
+        if os.path.isfile(c) and os.path.getsize(c) > 0:
+            return c, os.path.getsize(c)
+    return None
+
+def _external_candidates(data):
+    found = {}
+    tmpd = tempfile.mkdtemp(prefix="jp_ext_")
+    for name, args in (("zpaq", ["a", "{out}", "{inp}", "-m1"]),
+                       ("lpaq", ["{inp}", "{out}"]),
+                       ("paq8px", ["-1", "{inp}"])):
+        if not shutil.which(name):
+            continue
+        r = _retry(lambda n=name, a=args: _run_tool(n, a, data, tmpd), name)
+        if r:
+            found[name] = r
+    return found, tmpd
+
+def _finish_pick(slots, ext, tmpd, infile, out_main):
+    import shutil as _sh
+    base = _slot_dir(infile)
+    stem = _stem(infile)
+    best = os.path.join(base, f"{stem}.x.best")
+    final = os.path.join(base, f"{stem}.x.final")
+    try:
+        small = {k: os.path.getsize(v[0]) for k, v in slots.items() if v[1] <= 16}
+        if small:
+            w = min(small, key=small.get)
+            _sh.copyfile(slots[w][0], best)
+
+        finalists = {}
+        if os.path.isfile(best):
+            finalists["best"] = (best, os.path.getsize(best), "jp")
+        for k, (p, t_id) in slots.items():
+            if t_id >= 256:
+                finalists[f"a{t_id}"] = (p, os.path.getsize(p), "a256")
+        for k in ("zpaq", "lpaq", "paq8px"):
+            if k in ext:
+                p, s = ext[k]
+                finalists[k] = (p, s, k)
+
+        if finalists:
+            win = min(finalists, key=lambda n: finalists[n][1])
+            wpath, wsz, wfam = finalists[win]
+            if os.path.abspath(wpath) != os.path.abspath(final):
+                _sh.copyfile(wpath, final)
+            print(f"  stage 2: {win} ({wsz:,}B, {wfam})")
+
+        pair = []
+        if os.path.isfile(final):
+            pair.append(("final", final, os.path.getsize(final)))
+        if os.path.isfile(out_main):
+            pair.append(("main", out_main, os.path.getsize(out_main)))
+
+        survivor = None
+        if pair:
+            name, path, sz = min(pair, key=lambda c: c[2])
+            keeper = os.path.join(base, f"{stem}.x.final")
+            if os.path.abspath(path) != os.path.abspath(keeper):
+                _sh.copyfile(path, keeper)
+            survivor = (name, keeper, sz)
+            print(f"  stage 3: {name} wins ({sz:,}B)")
+
+        for n, p, s in pair:
+            if survivor and os.path.abspath(p) != os.path.abspath(survivor[1]):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
+        for k, (p, tid) in slots.items():
+            if survivor and os.path.abspath(p) == os.path.abspath(survivor[1]):
                 continue
-            outp = os.path.join(tmpd, f"{name}.jpx")
-            argv = [exe] + [a.replace("{inp}", src).replace("{out}", outp) for a in cmd[1:]]
             try:
-                subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=EXT_TIMEOUT, check=False)
+                os.remove(p)
             except Exception:
-                continue
-            cand = outp if os.path.isfile(outp) else src + ".jpx"
-            if os.path.isfile(cand) and os.path.getsize(cand) > 0:
-                res[name] = os.path.getsize(cand)
+                pass
+        if os.path.abspath(best) != (os.path.abspath(survivor[1]) if survivor else ""):
+            try:
+                os.remove(best)
+            except Exception:
+                pass
+
+        if survivor:
+            print(f"  single survivor: {os.path.basename(survivor[1])}  ({survivor[2]:,}B)")
+        return survivor
     finally:
         _sh.rmtree(tmpd, ignore_errors=True)
-    return res
-
-def _final_pick(slots, ext, infile):
-    """Compare b1..b16 against external results; keep the single best file."""
-    base = _slot_dir(infile)
-    table = dict(slots); table.update(ext)
-    if not table:
-        return None
-    winner = min(table, key=table.get)
-    print(f"  pick: winner={winner}  size={table[winner]}B  "
-          f"(of {len(table)} options: {', '.join(table)})")
-    if CHOICE_LOG:
-        try:
-            with open(CHOICE_LOG, "w", encoding="utf-8") as fh:
-                json.dump({"winner": winner, "size": table[winner], "all": table}, fh)
-        except Exception:
-            pass
-    return winner, table
 
 A256_MODE        = os.environ.get("PPMD_A256_MODE", "blocksweep4400").lower()
 A256_ALLOW_FULL  = os.environ.get("PPMD_A256_ALLOW_FULL", "0") == "1"
@@ -8296,8 +8374,8 @@ class Compressor:
         print(f"\n  >>> BEST SIZE SAVED: {out}  ({len(final_blob):,} bytes) <<<")
 
         if PICKS:
-            _ext = _try_external(data, infile) if EXTERNAL else {}
-            _pick = _final_pick(_slots, _ext, infile)
+            _ext, _tmp = (_external_candidates(data) if EXTERNAL else ({}, tempfile.mkdtemp(prefix="jp_ext_")))
+            _finish_pick(_slots, _ext, _tmp, infile, out)
 
         elapsed = time.time() - t_start
         bps = len(data) / elapsed if elapsed > 0 else 0.0
